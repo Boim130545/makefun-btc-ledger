@@ -11,6 +11,14 @@ import math
 STEP_MS = 15 * 60_000
 HOLD = {"action": "hold"}
 
+# Strategy Hyperparameters
+LOOKBACK_CANDLES = 12       # 3 hours momentum lookback
+MAD_WINDOW_CANDLES = 24     # 6 hours volatility/MAD window
+BUY_POSITION_PCT = 40       # 40% position size for entries
+SELL_POSITION_PCT = 100     # 100% position size for exits
+MOMENTUM_THRESHOLD = 0.002  # 0.2% outperformance threshold
+SHOCK_THRESHOLD = -0.04     # 4% drop shock exit
+
 class AssetMemory:
     def __init__(self):
         self.closes = []
@@ -26,13 +34,13 @@ class Strategy:
         self.step_count = 0
         self.total_trades = 0
         self.circuit_broken = False
-        # Parameters tuned for robust trade frequency (30-80 trades) and low drawdown
-        self.lookback = 12       # 3 hours momentum lookback
-        self.mad_window = 24     # 6 hours volatility/MAD window
-        self.buy_pct = 40        # 40% position size for entries
-        self.sell_pct = 100      # 100% position size for exits
-        self.momentum_threshold = 0.002  # 0.2% outperformance threshold
-        self.shock_threshold = -0.04     # 4% drop shock exit
+        # Reference module-level parameter constants
+        self.lookback = LOOKBACK_CANDLES
+        self.mad_window = MAD_WINDOW_CANDLES
+        self.buy_pct = BUY_POSITION_PCT
+        self.sell_pct = SELL_POSITION_PCT
+        self.momentum_threshold = MOMENTUM_THRESHOLD
+        self.shock_threshold = SHOCK_THRESHOLD
 
     def decide(self, line):
         try:
