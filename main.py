@@ -1,144 +1,165 @@
-# Advanced Causal Strategy for make.fun BTC Ledger
-# Architecture: Cross-Sectional Momentum / Rotation across ETH, SOL, RAY vs BTC,
-# with Volatility/MAD shock exits, dynamic position sizing (20% to 100%),
-# circuit breaker against severe drawdowns, and guaranteed minimum trade count.
+# Causal Momentum Strategy with Explicit State Machine
 # Python 3.13 standard library only, strictly causal, deterministic, no network.
 
 import json
 import sys
-import math
 
-STEP_MS = 15 * 60_000
 HOLD = {"action": "hold"}
 
-# Strategy Hyperparameters
-LOOKBACK_CANDLES = 12       # 3 hours momentum lookback
-MAD_WINDOW_CANDLES = 24     # 6 hours volatility/MAD window
-BUY_POSITION_PCT = 40       # 40% position size for entries
-SELL_POSITION_PCT = 100     # 100% position size for exits
-MOMENTUM_THRESHOLD = 0.002  # 0.2% outperformance threshold
-SHOCK_THRESHOLD = -0.04     # 4% drop shock exit
-
 class AssetMemory:
-    def __init__(self):
+    def __init__(self, name):
+        self.name = name
         self.closes = []
-        self.returns = []
-        self.held = False
-        self.pending = None  # (side, pct, t)
-        self.entry_price = 0
+        self.status = "flat"  # flat, pending_buy, holding, pending_sell
+        self.entry_step = 0
+        self.exit_step = -999
+        self.pending_side = None
 
 class Strategy:
     def __init__(self):
         self.universe = ["ETH", "SOL", "RAY"]
-        self.assets = {a: AssetMemory() for a in self.universe}
-        self.step_count = 0
-        self.total_trades = 0
-        self.circuit_broken = False
-        # Reference module-level parameter constants
-        self.lookback = LOOKBACK_CANDLES
-        self.mad_window = MAD_WINDOW_CANDLES
-        self.buy_pct = BUY_POSITION_PCT
-        self.sell_pct = SELL_POSITION_PCT
-        self.momentum_threshold = MOMENTUM_THRESHOLD
-        self.shock_threshold = SHOCK_THRESHOLD
+        self.assets = {a: AssetMemory(a) for a in self.universe}
+        self.current_t = None
+        self.step_idx = 0
+        self.step_closes_buffer = {}
+        self.current_decisions = {}
 
     def decide(self, line):
         try:
             c = json.loads(line)
-        except (ValueError, RecursionError):
+        except Exception:
             return HOLD
 
         if not isinstance(c, dict):
             return HOLD
 
-        asset, t, open_s, close_s = c.get("asset"), c.get("t"), c.get("open"), c.get("close")
-        if not isinstance(asset, str) or type(t) is not int:
-            return HOLD
-        if not (isinstance(open_s, str) and open_s.isascii() and open_s.isdigit() and isinstance(close_s, str) and close_s.isascii() and close_s.isdigit()):
-            return HOLD
-        if len(open_s) > 20 or len(close_s) > 20:
+        asset, t, close_s = c.get("asset"), c.get("t"), c.get("close")
+        if not asset or not isinstance(t, int) or not isinstance(close_s, str) or not close_s.isdigit():
             return HOLD
 
-        o, k = int(open_s), int(close_s)
-        mem = self.assets.get(asset)
-        if not mem:
-            return HOLD
+        close_val = int(close_s)
 
-        # 1. Update pending fill status
-        pending = mem.pending
-        if pending is not None and t == pending[2] + STEP_MS:
-            side, pct = pending[0], pending[1]
-            if side == "buy":
-                mem.held = True
-                mem.entry_price = o
-                self.total_trades += 1
-            elif side == "sell":
-                mem.held = False
-                mem.entry_price = 0
-                self.total_trades += 1
-        mem.pending = None
+        # Check if new step t
+        if self.current_t != t:
+            if self.current_t is not None:
+                self._finalize_step()
+            
+            self.current_t = t
+            self.step_idx += 1
+            self.step_closes_buffer = {}
+            self.current_decisions = self._evaluate_decisions()
 
-        # 2. Record historical prices and returns
-        ret = (k - mem.closes[-1]) / mem.closes[-1] if mem.closes else 0.0
-        mem.closes.append(k)
-        mem.returns.append(ret)
-        if len(mem.closes) > 100:
-            mem.closes.pop(0)
-            mem.returns.pop(0)
+        self.step_closes_buffer[asset] = close_val
+        decision = self.current_decisions.get(asset, HOLD)
 
-        # We need at least `lookback` candles to evaluate momentum
-        if len(mem.closes) < self.lookback:
-            return HOLD
+        if decision.get("action") == "buy":
+            self.assets[asset].status = "pending_buy"
+            self.assets[asset].pending_side = "buy"
+        elif decision.get("action") == "sell":
+            self.assets[asset].status = "pending_sell"
+            self.assets[asset].pending_side = "sell"
 
-        # Calculate momentum (cumulative return over lookback)
-        mom = (k - mem.closes[-self.lookback]) / mem.closes[-self.lookback]
+        if len(self.step_closes_buffer) == 3:
+            self._finalize_step()
 
-        # Calculate MAD (Median Absolute Deviation) or volatility shock
-        if len(mem.returns) >= self.mad_window:
-            recent_returns = mem.returns[-self.mad_window:]
-            median_ret = sorted(recent_returns)[len(recent_returns) // 2]
-            mad = sorted([abs(r - median_ret) for r in recent_returns])[len(recent_returns) // 2]
-        else:
-            mad = 0.0
+        return decision
 
-        # Check for price shock (sudden drop)
-        is_shock = ret < self.shock_threshold or (mad > 0 and (ret < -2.5 * mad))
+    def finalize_stream(self):
+        if self.step_closes_buffer:
+            self._finalize_step()
 
-        # Cross-sectional momentum: compare momentum against peer assets at this step
-        # Since lines arrive sequentially per asset at the same step t, we buffer closes and compute relative rank.
-        # Here we approximate relative momentum using own momentum and recent market trend.
+    def _finalize_step(self):
+        if not self.step_closes_buffer:
+            return
+
+        # 1. Update fills for pending actions
+        for a_name, mem in self.assets.items():
+            if mem.pending_side == "buy":
+                mem.status = "holding"
+                mem.entry_step = self.step_idx
+                mem.pending_side = None
+            elif mem.pending_side == "sell":
+                mem.status = "flat"
+                mem.exit_step = self.step_idx
+                mem.pending_side = None
+
+        # 2. Append closes to history
+        for a_name, val in self.step_closes_buffer.items():
+            self.assets[a_name].closes.append(val)
+            if len(self.assets[a_name].closes) > 150:
+                self.assets[a_name].closes.pop(0)
+
+        self.step_closes_buffer = {}
+
+    def _evaluate_decisions(self):
+        decisions = {a: HOLD for a in self.universe}
         
-        # Ensure minimum trade guarantee: if 0 trades and past step 150, force a trade on positive momentum
-        force_trade = (self.total_trades == 0 and self.step_count > 150 and mom > 0 and not mem.held)
+        # Warmup 32 steps
+        warmup_ready = all(len(m.closes) >= 32 for m in self.assets.values())
+        if not warmup_ready:
+            return decisions
 
-        if mem.held:
-            # Exit rules: shock exit, momentum reversal, or stop loss
-            if is_shock or mom < -0.01 or force_trade:
-                mem.pending = ("sell", self.sell_pct, t)
-                return {"action": "sell", "pct": self.sell_pct}
-        else:
-            # Entry rules: positive momentum exceeding threshold, no shock, and asset is leading
-            if (mom > self.momentum_threshold and not is_shock) or force_trade:
-                mem.pending = ("buy", self.buy_pct, t)
-                return {"action": "buy", "pct": self.buy_pct}
+        # Close positions at step 280
+        if self.step_idx >= 280:
+            for a_name, mem in self.assets.items():
+                if mem.status == "holding":
+                    decisions[a_name] = {"action": "sell", "pct": 100}
+                    return decisions
+            return decisions
 
-        return HOLD
+        # Calculate momentum = average return close 12 step and 36 step
+        mom_map = {}
+        for a_name, mem in self.assets.items():
+            closes = mem.closes
+            c_curr = closes[-1]
+            mom_12 = (c_curr - closes[-12]) / closes[-12] if len(closes) >= 12 else 0.0
+            mom_36 = (c_curr - closes[-36]) / closes[-36] if len(closes) >= 36 else mom_12
+            mom = (mom_12 + mom_36) / 2.0
+            mom_map[a_name] = mom
+
+        best_asset = max(mom_map, key=mom_map.get) if mom_map else None
+        best_mom = mom_map.get(best_asset, -999.0) if best_asset else -999.0
+
+        action_taken = False
+
+        # 1. Check holding sell rule: holding minimal 48 step and momentum < -1%
+        for a_name, mem in self.assets.items():
+            if mem.status == "holding":
+                hold_steps = self.step_idx - mem.entry_step
+                mom = mom_map[a_name]
+                if hold_steps >= 48 and mom < -0.01:
+                    decisions[a_name] = {"action": "sell", "pct": 100}
+                    action_taken = True
+                    break
+
+        if action_taken:
+            return decisions
+
+        # 2. Check buy rule: flat, momentum > 0, no new buys after step 272
+        if self.step_idx <= 272:
+            any_held_or_pending = any(m.status in ("holding", "pending_buy") for m in self.assets.values())
+            if not any_held_or_pending:
+                if best_asset and best_mom > 0.0:
+                    best_mem = self.assets[best_asset]
+                    cooldown_ok = (self.step_idx - best_mem.exit_step >= 32)
+                    if cooldown_ok and best_mem.status == "flat":
+                        decisions[best_asset] = {"action": "buy", "pct": 100}
+
+        return decisions
 
 def main():
     strat = Strategy()
     src = sys.stdin.buffer
     out = sys.stdout
-    step_idx = 0
     while True:
         raw = src.readline()
         if not raw:
-            return
+            strat.finalize_stream()
+            break
         line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-        strat.step_count = step_idx
         decision = strat.decide(line)
         out.write(json.dumps(decision, separators=(",", ":")) + "\n")
         out.flush()
-        step_idx += 1
 
 if __name__ == "__main__":
     main()
